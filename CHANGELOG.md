@@ -3,6 +3,33 @@
 All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), following [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-31
+### Fixed
+- **The integration went silent after the broker connection dropped.** On 2026-12-31 the router restarted at 03:18 (a UniFi firmware update). Reclaim's last message arrived at 03:17 and nothing was written or logged for the next 7 hours. lua-mosquitto's `loop()` does not raise an error when the connection is lost; it returns `nil, code, message` and calls `ON_DISCONNECT`. Neither was handled, so the script kept looping on a dead client.
+  - `loop()`, `connect()`, `publish()` and `subscribe()` results are checked. A lost connection drops the client and reconnects with back-off (5, 15, 30, 60, 120, then 300 s).
+  - A watchdog reconnects when no message has arrived for 3 poll intervals (3 minutes while idle).
+  - Optional `ReclaimHW_Status` parameter: `OK`, `Connecting`, or `ERROR: <why> (retry in N s)`. The error is logged once per change.
+### Changed
+- No `INFO` log line for every message (it is a debug line now).
+- Values are written only when they change, and again every 10 minutes. `ReclaimHW_LastUpdated` is still written with every message.
+- The MQTT client id is `reclaim-cbus-<unit>` (was `reclaim-cbus` for everyone, which clashes if two homes use this with the same broker).
+- All settings can be set in the resident script's `config` table: tank size and target, cold water, shower temperature and flow, the COP model, poll intervals, the network name, and any User Parameter name (`params = { current_a = false }` skips one). The library defaults are the 1.2.0 values.
+- The library returns its module, so `local reclaim = require("user.reclaim")` works as well as the global.
+### Tests
+- `tests/test_poll.lua` (offline, a fake lua-mosquitto with the real return conventions): connect, values written, no per-message log, change-only writes, the 03:17 drop (status shows it, the client is destroyed, back-off, reconnect when the broker returns), the watchdog, a renamed output and the thermal model. The 1.2.0 library fails at the first check that needs a status or a reconnect.
+
+## [1.2.0] - 2026-12-30
+### Added
+- Reclaim Tank Insights thermal model:
+  - `ReclaimHW_TankEnergy` (kWh): Stored thermal energy in tank above cold water baseline.
+    - `ReclaimHW_TankSOC` (%): Tank thermal state of charge relative to 60°C target setpoint.
+    - `ReclaimHW_EstCOP`: Real-time empirical inverter heat pump Coefficient of Performance based on ambient air and water temperature.
+    - `ReclaimHW_HeatOutput` (kW): Instantaneous thermal heat delivery to the tank.
+    - `ReclaimHW_ReheatTime` (min): Estimated time to reach full 60°C charge.
+    - `ReclaimHW_HotWaterVol` (L): Estimated usable 42°C blended hot water volume.
+    - `ReclaimHW_ShowerMins` (min): Available continuous shower runtime in minutes based on 8.0 L/min flow rate at 42°C.
+  - Created LogicMachine Trend Logs (Category: "Hot Water") for Tank Temperature, Electrical Power, Tank SOC, Stored Energy, Estimated COP, Heat Output, Shower Minutes Available, and Outlet Temperature.
+
 ## [1.1.1] - 2026-12-30
 ### Changed
 - Changed debug toggle parameter from `ReclaimHW_Debug` to global C-Bus UserParam `Debug` (`0/250/65535`).

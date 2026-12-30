@@ -20,7 +20,8 @@ The integration connects via mutual TLS to Reclaim's AWS IoT Core broker, subscr
 | File | LogicMachine slot | Purpose |
 |---|---|---|
 | `user_library_reclaim.lua` | User library | Core driver module — registered as `reclaim` |
-| `script_resident_poll.lua` | Resident script (Sleep = 5 s) | Execution wrapper |
+| `script_resident_poll.lua` | Resident script (Sleep = 5 s) | Holds the configuration and calls the library |
+| `tests/test_poll.lua` | (not installed) | Offline test: `luajit tests/test_poll.lua` |
 
 ---
 
@@ -117,6 +118,24 @@ Save and reload scripts (**Tools → Reload scripts**).
 
 ---
 
+## Configuration
+
+Everything is set in the resident script's `config` table; anything you leave out uses the default.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `cbus_network` | `Ethernet` | Network name of the User Parameters |
+| `debug_param` | `Debug` | Boolean User Parameter that turns on verbose logging |
+| `tank_capacity_l` | 315 | Tank size in litres |
+| `tank_target_c` | 60 | Full-charge temperature |
+| `cold_water_c` | 15 | Mains temperature when the inlet sensor reads outside 5-30 °C |
+| `shower_temp_c`, `shower_flow_lpm` | 42, 8.0 | Shower model for litres and minutes |
+| `cop_base`, `cop_per_c` | 2.8, 0.075 | Estimated COP = base + per_c × ambient − 0.015 × (outlet − 55), limited to 1.5-6.5 |
+| `poll_active_s`, `poll_idle_s` | 30, 60 | Read requests while the compressor runs and while idle |
+| `watchdog_polls` | 3 | Reconnect when no message arrives for this many poll intervals |
+| `params` | `{}` | Rename any output (`tank_temp = "HW_Tank"`) or skip it (`current_a = false`) |
+| `status_param` | `ReclaimHW_Status` | Connection status text |
+
 ## Step 6 — C-Bus User Parameters
 
 Create the following User Parameters in your C-Bus project / LogicMachine under **Network 0 (App 250)**:
@@ -135,20 +154,46 @@ Create the following User Parameters in your C-Bus project / LogicMachine under 
 | `ReclaimHW_CompSpeed` | UInt32 (12) | RPM | Compressor inverter speed |
 | `ReclaimHW_CompHours` | UInt32 (12) | hrs | Lifetime compressor run hours |
 | `ReclaimHW_CompStarts` | UInt32 (12) | starts | Lifetime compressor start count |
+| `ReclaimHW_TankEnergy` | Float (14) | kWh | Tank stored thermal energy |
+| `ReclaimHW_TankSOC` | Float (14) | % | Tank thermal state of charge (0–100%) |
+| `ReclaimHW_EstCOP` | Float (14) | — | Real-time estimated Coefficient of Performance |
+| `ReclaimHW_HeatOutput` | Float (14) | kW | Instantaneous thermal heat delivery |
+| `ReclaimHW_ReheatTime` | Float (14) | min | Estimated reheat time to 60°C target setpoint |
+| `ReclaimHW_HotWaterVol` | Float (14) | L | Usable blended 42°C hot water volume |
+| `ReclaimHW_ShowerMins` | Float (14) | min | Available shower duration (8.0 L/min @ 42°C) |
 | `ReclaimHW_LastUpdated` | String (255) | — | Last telemetry timestamp string |
+| `ReclaimHW_Status` | String (255) | — | Optional. `OK`, `Connecting` or `ERROR: ...` (connection state) |
 | `Debug` | Boolean (1) | — | Global debug logging toggle |
 
 ---
 
-## Step 7 — Verification & Logging
+## Step 7 — LogicMachine Trend Logs
+
+The following trend logs are configured under **LogicMachine → Trends** in category **Hot Water**:
+
+| Trend Log Name | Source Object | Resolution | Aggregation | Description |
+|---|---|---|---|---|
+| `Hot Water Tank Temp` | `ReclaimHW_TankTemp` | 5 min | Average | Tank water temperature history |
+| `Hot Water Power` | `ReclaimHW_Power` | 5 min | Average | Instantaneous power draw |
+| `Hot Water Tank SOC` | `ReclaimHW_TankSOC` | 5 min | Average | Tank state of charge % |
+| `Hot Water Stored Energy` | `ReclaimHW_TankEnergy` | 15 min | Average | Net stored thermal energy |
+| `Hot Water Heat Pump COP` | `ReclaimHW_EstCOP` | 5 min | Average | Real-time estimated COP |
+| `Hot Water Heat Output` | `ReclaimHW_HeatOutput` | 5 min | Average | Thermal heat delivery rate (kW) |
+| `Hot Water Shower Runtime Available` | `ReclaimHW_ShowerMins` | 15 min | Average | Usable shower time (min @ 42°C) |
+| `Hot Water Outlet Temp` | `ReclaimHW_OutletTemp` | 5 min | Average | Heat pump outlet water temp |
+
+---
+
+## Step 8 — Verification & Logging
 
 1. Open **LogicMachine → Tools → Log viewer**.
 2. Within 10–15 seconds of enabling the resident script, you will see:
    ```
-   RECLAIM [INFO]: Connected to AWS IoT Core (a254daig9zo2wn-ats.iot.ap-southeast-2.amazonaws.com)
-   RECLAIM [INFO]: Subscribed to dontek<mac_hex>/status/psw
-   RECLAIM [INFO]: ON_MESSAGE received on dontek<mac_hex>/status/psw (len=1295)
+   RECLAIM [INFO]: Connected to AWS IoT Core
    ```
+   After that the log stays quiet while things work. `ReclaimHW_Status` reads `OK`.
+   If the connection drops (a router restart, an internet outage) you will see one `RECLAIM [WARN]: status: ERROR: connection lost ...`
+   line, then `Connected to AWS IoT Core` again when it comes back.
 3. When the global `Debug` User Parameter is enabled (`true`), the script logs detailed register decodes and value updates.
 
 ---

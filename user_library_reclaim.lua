@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Platform : Clipsal C-Bus 5500AC (LogicMachine OEM), Lua 5.1
 -- Protocol : AWS IoT Core MQTT, mutual TLS, port 8883
--- Version  : 1.1.0 (2026-12-30)
+-- Version  : 1.3.0 (2026-12-31)
 -- Author   : C-Bus Smart Home
 --
 -- File     : user_library_reclaim.lua
@@ -11,6 +11,15 @@
 --            Exposes global table `reclaim` with entry point reclaim.Resident_Poll()
 --
 -- CHANGELOG:
+--   v1.3.0 (2026-12-31): FIX: the integration went silent after the broker dropped the connection (seen 2026-12-31 03:17, no data for
+--                        7 hours, nothing logged). lua-mosquitto's loop() does not raise on a lost connection: it returns nil, code, message
+--                        and calls ON_DISCONNECT, and neither was handled, so the script kept looping on a dead client. Now: loop()'s
+--                        return value and ON_DISCONNECT are checked, the client reconnects with back-off (5 s up to 5 min), and a watchdog
+--                        reconnects if no message arrives for 3 poll intervals. ReclaimHW_Status shows OK or the error.
+--                        Quieter: no INFO line per message (debug only); values are written only when they change (and every 10 min).
+--                        All settings (tank size, target, shower, parameter names, intervals) can be overridden from the resident
+--                        script's config table; the defaults are the 1.2.0 values.
+--   v1.2.0 (2026-12-30): Added Tank Insights thermal model (stored thermal energy, state of charge %, estimated COP, instantaneous heat output, reheat time, blended 42°C hot water volume, and available shower runtime in minutes).
 --   v1.1.0 (2026-12-30): Fixed modbusVal interleaved register parsing, 12-char MAC hexid derivation, and string network parameter.
 --   v1.0.0 (2025-01-01): Initial release.
 -- =============================================================================
@@ -21,7 +30,8 @@
 -- =============================================================================
 
 local mqtt = require('mosquitto')
-local sec = require('user.secrets').reclaim
+local json = require('json')
+local sec  = require('user.secrets').reclaim
 
 local R = {}
 reclaim = R   -- global registration so LogicMachine resident scripts can call reclaim.Resident_Poll()
@@ -31,51 +41,43 @@ reclaim = R   -- global registration so LogicMachine resident scripts can call r
 -- SECTION 2 — CONFIGURATION
 -- =============================================================================
 
--- C-Bus network number used for all UserParam reads/writes (0 = local).
-local CBUS_NETWORK = 0
+-- Defaults. Every value here can be overridden from the resident script: reclaim.Resident_Poll({ tank_capacity_l = 250, ... }).
+local DEFAULTS = {
+  cbus_network         = "Ethernet",   -- C-Bus network name for the User Parameters ("Ethernet" = local network 0)
+  debug_param          = "Debug",      -- boolean User Parameter that turns on verbose logging
+  aws_hostname         = "a254daig9zo2wn-ats.iot.ap-southeast-2.amazonaws.com",   -- Reclaim's AWS IoT Core endpoint (all units)
+  mqtt_port            = 8883,
+  mqtt_keepalive       = 60,           -- seconds
+  mqtt_client_id       = nil,          -- nil = "reclaim-cbus-" .. hexid (unique per unit). Must be unique per installation.
+  poll_active_s        = 30,           -- read request while the compressor runs
+  poll_idle_s          = 60,           -- read request while idle
+  watchdog_polls       = 3,            -- reconnect when no message arrives for this many poll intervals
+  rewrite_after_s      = 600,          -- an unchanged value is written again after this long
+  loop_timeout_ms      = 200,          -- client:loop() wait per resident cycle
+  -- tank model (Reclaim / Sanden 315 L by default)
+  tank_capacity_l      = 315,
+  tank_target_c        = 60.0,
+  cold_water_c         = 15.0,         -- used when the inlet sensor is outside 5-30 C
+  shower_temp_c        = 42.0,
+  shower_flow_lpm      = 8.0,
+  nominal_heat_kw      = 4.5,
+  cop_base             = 2.8,          -- estimated COP = cop_base + cop_per_c x ambient - 0.015 x (outlet - 55), clamped 1.5-6.5
+  cop_per_c            = 0.075,
+  status_param         = "ReclaimHW_Status",       -- OK / Connecting / ERROR: ...   (optional: create it to see the state)
+  last_updated_param   = "ReclaimHW_LastUpdated",
+  params               = nil,          -- override any User Parameter name, e.g. { tank_temp = "HW_Tank" }; false = do not write it
+}
 
--- AWS IoT Core endpoint (ap-southeast-2 ATS endpoint for Reclaim).
-local AWS_HOSTNAME = "a254daig9zo2wn-ats.iot.ap-southeast-2.amazonaws.com"
+-- Backoff between reconnect attempts (seconds), indexed by consecutive failures.
+local RECONNECT_BACKOFF = { 5, 15, 30, 60, 120, 300 }
 
--- MQTT port for mutual TLS.
-local MQTT_PORT = 8883
+local SPECIFIC_HEAT_WATER_KWH = 0.0011622 -- kWh per litre per °C (4.186 kJ / 3600)
 
--- MQTT keep-alive interval (seconds).
-local MQTT_KEEPALIVE = 60
+-- Modbus read request: register 1, value 1 asks the unit for a full dump.
+local READ_REG, READ_VAL = 1, 1
 
--- MQTT client ID — must be unique per 5500AC installation.
-local MQTT_CLIENT_ID = "reclaim-cbus"
-
--- Number of characters to use from the hex-encoded unit_id to form the device hexid.
-local HEXID_LENGTH = 14
-
--- Base Modbus register for the flat read-back array. The modbusVal response
--- array is zero-indexed; register N maps to array index (N - BASE_REG).
-local BASE_REG = 1
-
--- Modbus register number used in the read-request payload. The device returns
--- a flat array of all registers starting from this register.
-local READ_REG = 1
-
--- Value sent in the modbusVal field of a read request (triggers a full dump).
-local READ_VAL = 1
-
--- UserParam name used to enable verbose debug logging (global Debug parameter 0/250/65535).
-local DEBUG_PARAM = "Debug"
-
--- When the compressor pump is active, poll this often (seconds).
-local POLL_INTERVAL_ACTIVE_S = 30
-
--- When the system is idle, poll this often (seconds).
-local POLL_INTERVAL_IDLE_S = 60
-
--- Resident script sleep interval (seconds). The poll logic inside the loop
--- decides whether to actually fire a read request on each wake-up.
-local RESIDENT_SLEEP_S = 5
-
--- MQTT loop timeout (milliseconds) passed to client:loop() each cycle.
-local MQTT_LOOP_TIMEOUT_MS = 200
-
+-- Active config (DEFAULTS merged with the resident script's table on each poll).
+local C = DEFAULTS
 
 -- =============================================================================
 -- SECTION 3 — ID MAPS / LOOKUP TABLES
@@ -116,22 +118,36 @@ local REGISTER_MAP = {
   [40990] = { field = "boost",         scale = 1,      signed = false },
 }
 
--- UserParam names to write for each decoded field.
+-- UserParam names to write for each decoded field (defaults; override with config.params).
 -- nil entries are silently ignored by safeSetUserParam.
-local PARAM_MAP = {
-  tank_temp    = "ReclaimHW_TankTemp",
-  ambient_temp = "ReclaimHW_AmbientTemp",
-  outlet_temp  = "ReclaimHW_OutletTemp",
-  inlet_temp   = "ReclaimHW_InletTemp",
-  power_w      = "ReclaimHW_Power",
-  current_a    = "ReclaimHW_Current",
-  pump         = "ReclaimHW_PumpActive",
-  boost        = "ReclaimHW_BoostActive",
-  mode         = "ReclaimHW_Mode",
-  comp_speed   = "ReclaimHW_CompSpeed",
-  comp_hours   = "ReclaimHW_CompHours",
-  comp_starts  = "ReclaimHW_CompStarts",
+local DEFAULT_PARAM_MAP = {
+  tank_temp     = "ReclaimHW_TankTemp",
+  ambient_temp  = "ReclaimHW_AmbientTemp",
+  outlet_temp   = "ReclaimHW_OutletTemp",
+  inlet_temp    = "ReclaimHW_InletTemp",
+  power_w       = "ReclaimHW_Power",
+  current_a     = "ReclaimHW_Current",
+  pump          = "ReclaimHW_PumpActive",
+  boost         = "ReclaimHW_BoostActive",
+  mode          = "ReclaimHW_Mode",
+  comp_speed    = "ReclaimHW_CompSpeed",
+  comp_hours    = "ReclaimHW_CompHours",
+  comp_starts   = "ReclaimHW_CompStarts",
+  tank_energy   = "ReclaimHW_TankEnergy",
+  tank_soc      = "ReclaimHW_TankSOC",
+  est_cop       = "ReclaimHW_EstCOP",
+  heat_output   = "ReclaimHW_HeatOutput",
+  reheat_time   = "ReclaimHW_ReheatTime",
+  hot_water_vol = "ReclaimHW_HotWaterVol",
+  shower_mins   = "ReclaimHW_ShowerMins",
 }
+
+-- The parameter name for a field: config.params wins (false = do not write), then the default.
+local function paramFor(field)
+  local over = C.params
+  if type(over) == "table" and over[field] ~= nil then return over[field] end
+  return DEFAULT_PARAM_MAP[field]
+end
 
 
 -- =============================================================================
@@ -159,6 +175,18 @@ local _missingParamWarned = {}
 -- Tracks whether we logged a connection error this cycle (avoids spam).
 local _connectErrorLogged = false
 
+-- Reconnect back-off and the watchdog.
+local _failCount       = 0
+local _retryAt         = 0
+local _lastMessageTime = 0
+local _connectedAt     = 0
+
+-- Change-only writes: last value written per param and when.
+local _lastWritten, _lastWrittenAt = {}, {}
+
+-- Last status text written, so it is written (and logged) only on change.
+local _lastStatus = nil
+
 
 -- =============================================================================
 -- SECTION 5 — LOGGING HELPERS
@@ -167,8 +195,8 @@ local _connectErrorLogged = false
 -- Returns true when the global Debug UserParam (0/250/65535) is set to a truthy value.
 local function isDebuggingEnabled(network, custom_debug_param, explicit_debug)
   if explicit_debug == true then return true end
-  local net = network or CBUS_NETWORK or 0
-  local param_name = custom_debug_param or DEBUG_PARAM
+  local net = network or C.cbus_network or "Ethernet"
+  local param_name = custom_debug_param or C.debug_param
   local ok, val = pcall(GetUserParam, net, param_name)
   if ok and val ~= nil then
     return val == true or val == 1 or val == "1" or val == "true"
@@ -199,7 +227,8 @@ end
 
 -- Read a UserParam by name. Returns the value on success, nil on error.
 local function safeGetUserParam(network, name)
-  local ok, val = pcall(GetUserParam, network, name)
+  local net = network or C.cbus_network or "Ethernet"
+  local ok, val = pcall(GetUserParam, net, name)
   return ok and val or nil
 end
 
@@ -207,14 +236,14 @@ end
 --   value == nil  → silent no-op (no guard needed at call sites)
 --   missing param → warns once per param per session, then is silent
 local function safeSetUserParam(network, name, value, dbg)
-  if value == nil then return end
-  local net = network or CBUS_NETWORK
-  local ok, err = pcall(SetUserParam, net, name, tostring(value))
+  if value == nil or name == nil or name == false then return end
+  local net = network or C.cbus_network or "Ethernet"
+  local ok, err = pcall(SetUserParam, net, name, value)
   if not ok then
     local key = tostring(net) .. ":" .. tostring(name)
     if not _missingParamWarned[key] then
-      warnlog("UserParam '" .. tostring(name) .. "' does not exist on network "
-              .. tostring(net) .. " – skipping write")
+      warnlog("UserParam '" .. tostring(name) .. "' does not exist on network '"
+              .. tostring(net) .. "' – skipping write: " .. tostring(err))
       _missingParamWarned[key] = true
     end
   else
@@ -222,6 +251,26 @@ local function safeSetUserParam(network, name, value, dbg)
   end
 end
 
+
+-- Write only when the value changed (or was last written more than rewrite_after_s ago). Numbers are compared after rounding to
+-- 2 decimals so float noise does not count as a change.
+local function setIfChanged(name, value, dbg)
+  if value == nil or name == nil or name == false then return end
+  local key = tostring(name)
+  local cmp = type(value) == "number" and string.format("%.2f", value) or tostring(value)
+  local t = os.time()
+  if _lastWritten[key] == cmp and t - (_lastWrittenAt[key] or 0) < C.rewrite_after_s then return end
+  _lastWritten[key], _lastWrittenAt[key] = cmp, t
+  safeSetUserParam(C.cbus_network, name, value, dbg)
+end
+
+-- Status text for the optional status parameter. Logged once per change.
+local function setStatus(text, dbg)
+  if text == _lastStatus then return end
+  _lastStatus = text
+  if text:find("^ERROR") then warnlog("status: " .. text) else debuglog("status: " .. text, dbg) end
+  setIfChanged(C.status_param, text, dbg)
+end
 
 -- =============================================================================
 -- SECTION 7 — UTILITY FUNCTIONS
@@ -347,10 +396,95 @@ end
 -- When the compressor is active we want frequent updates; otherwise we back off.
 local function derivePollInterval(pumpActive)
   if pumpActive then
-    return POLL_INTERVAL_ACTIVE_S
+    return C.poll_active_s
   end
-  return POLL_INTERVAL_IDLE_S
+  return C.poll_idle_s
 end
+
+-- Calculate thermal energy stored in tank above cold water baseline (kWh).
+function R.calcStoredEnergy(tankTemp, coldTemp, capacityL)
+  if tankTemp == nil then return nil end
+  local cold = coldTemp or C.cold_water_c
+  local cap  = capacityL or C.tank_capacity_l
+  local deltaT = math.max(0, tankTemp - cold)
+  local kwh = cap * deltaT * SPECIFIC_HEAT_WATER_KWH
+  return math.floor(kwh * 100 + 0.5) / 100
+end
+local calcStoredEnergy = R.calcStoredEnergy
+
+-- Calculate thermal state of charge (% of 60°C target).
+function R.calcTankSOC(tankTemp, coldTemp, targetTemp)
+  if tankTemp == nil then return nil end
+  local cold   = coldTemp or C.cold_water_c
+  local target = targetTemp or C.tank_target_c
+  if target <= cold then return 0 end
+  local soc = ((tankTemp - cold) / (target - cold)) * 100
+  soc = math.max(0, math.min(100, soc))
+  return math.floor(soc * 10 + 0.5) / 10
+end
+local calcTankSOC = R.calcTankSOC
+
+-- Calculate empirical Coefficient of Performance (COP) based on ambient & outlet temp.
+function R.calcEstimatedCOP(ambientTemp, outletTemp, pumpActive, powerW)
+  if not pumpActive or (powerW and powerW < 100) then
+    return 0.0
+  end
+  local amb  = ambientTemp or 20.0
+  local outT = outletTemp or 60.0
+  local cop  = C.cop_base + (C.cop_per_c * amb) - (0.015 * (outT - 55.0))
+  cop = math.max(1.5, math.min(6.5, cop))
+  return math.floor(cop * 100 + 0.5) / 100
+end
+local calcEstimatedCOP = R.calcEstimatedCOP
+
+-- Calculate instantaneous thermal heat output delivery in kW.
+function R.calcThermalHeatOutput(powerW, cop, pumpActive)
+  if not pumpActive or powerW == nil or powerW < 100 or cop == nil or cop <= 0 then
+    return 0.0
+  end
+  local kw = (powerW * cop) / 1000.0
+  return math.floor(kw * 100 + 0.5) / 100
+end
+local calcThermalHeatOutput = R.calcThermalHeatOutput
+
+-- Calculate estimated reheat time in minutes to reach target temperature.
+function R.calcReheatTime(tankTemp, targetTemp, heatOutputKw, capacityL)
+  if tankTemp == nil then return nil end
+  local target = targetTemp or C.tank_target_c
+  if tankTemp >= target then return 0.0 end
+  local cap = capacityL or C.tank_capacity_l
+  local energyNeededKwh = cap * (target - tankTemp) * SPECIFIC_HEAT_WATER_KWH
+  local rateKw = (heatOutputKw and heatOutputKw > 0.5) and heatOutputKw or C.nominal_heat_kw
+  local mins = (energyNeededKwh / rateKw) * 60.0
+  return math.floor(mins + 0.5)
+end
+local calcReheatTime = R.calcReheatTime
+
+-- Calculate usable blended 42°C hot water volume in Litres.
+function R.calcHotWaterVolume(tankTemp, coldTemp, capacityL)
+  if tankTemp == nil then return nil end
+  local cold = coldTemp or C.cold_water_c
+  local cap  = capacityL or C.tank_capacity_l
+  local showerT = C.shower_temp_c
+  if tankTemp <= cold then return 0.0 end
+  if tankTemp <= showerT then
+    local partial = cap * ((tankTemp - cold) / (showerT - cold))
+    return math.floor(math.max(0, partial) + 0.5)
+  end
+  local vol = cap * ((tankTemp - cold) / (showerT - cold))
+  return math.floor(vol + 0.5)
+end
+local calcHotWaterVolume = R.calcHotWaterVolume
+
+-- Calculate estimated available shower duration in minutes (based on 8.0 L/min @ 42°C).
+function R.calcShowerMins(hotWaterVol, flowRateLpm)
+  if hotWaterVol == nil then return nil end
+  local flow = flowRateLpm or C.shower_flow_lpm
+  if flow <= 0 then return 0.0 end
+  local mins = hotWaterVol / flow
+  return math.floor(mins * 10 + 0.5) / 10
+end
+local calcShowerMins = R.calcShowerMins
 
 -- Build a sorted debug table string from a flat key→value table for log output.
 local function buildDebugTable(tbl, title)
@@ -370,71 +504,73 @@ end
 -- SECTION 9 — MQTT CONNECT / PUBLISH
 -- =============================================================================
 
--- Initialise the MQTT client and attach callbacks.
--- Creates _mqttClient and registers ON_CONNECT / ON_MESSAGE handlers.
--- Called once from Resident_Poll on the first cycle (or after disconnect).
+-- Drop the client (after an error, a disconnect or a silent broker) and schedule the next attempt with back-off.
+local function dropClient(reason, dbg)
+  if _mqttClient then
+    pcall(function() _mqttClient:disconnect() end)
+    pcall(function() _mqttClient:destroy() end)
+  end
+  _mqttClient, _mqttConnected = nil, false
+  _failCount = _failCount + 1
+  local delay = RECONNECT_BACKOFF[math.min(_failCount, #RECONNECT_BACKOFF)]
+  _retryAt = now() + delay
+  setStatus("ERROR: " .. tostring(reason) .. " (retry in " .. delay .. " s)", dbg)
+end
+
+-- Initialise the MQTT client, attach callbacks and start the connection.
+-- lua-mosquitto: connect/loop/publish return true on success, or nil, code, message on a lost connection (they only raise for
+-- programming errors), and ON_DISCONNECT(success, rc, text) runs when the broker goes away.
 local function initMqttClient(hexid, dbg)
   if not sec or not sec.unit_id then
-    warnlog("sec.unit_id is not defined — cannot initialise MQTT client")
+    setStatus("ERROR: secrets.reclaim.unit_id is not set", dbg)
+    return false
+  end
+  local client_id = C.mqtt_client_id or ("reclaim-cbus-" .. hexid)
+  debuglog("Initialising MQTT client id=" .. client_id, dbg)
+  setStatus("Connecting", dbg)
+
+  local client = mqtt.new(client_id, true)
+
+  -- Mutual TLS: CA, client certificate and key from user.secrets.
+  local tlsOk, tlsRes, _, tlsMsg = pcall(function() return client:tls_set(sec.cacert, nil, sec.cert, sec.key) end)
+  if not tlsOk or tlsRes == nil then
+    dropClient("TLS setup failed: " .. tostring(tlsOk and tlsMsg or tlsRes), dbg)
     return false
   end
 
-  debuglog("Initialising MQTT client id=" .. MQTT_CLIENT_ID, dbg)
-
-  local client = mqtt.new(MQTT_CLIENT_ID, true)
-
-  -- Mutual TLS — cacert, client cert, and private key from secrets.
-  local tlsOk, tlsErr = pcall(function()
-    client:tls_set(
-      sec.cacert,
-      nil,
-      sec.cert,
-      sec.key
-    )
-  end)
-  if not tlsOk then
-    warnlog("tls_set failed: " .. tostring(tlsErr))
-    return false
-  end
-
-  -- ── ON_CONNECT callback ────────────────────────────────────────────────────
-  client.ON_CONNECT = function(status)
-    if status then
+  client.ON_CONNECT = function(success, rc, text)
+    if success then
       _mqttConnected = true
       _connectErrorLogged = false
-      infolog("Connected to AWS IoT Core (" .. AWS_HOSTNAME .. ")")
+      _connectedAt = now()
+      _lastMessageTime = now()        -- the watchdog counts from the connection
+      infolog("Connected to AWS IoT Core")
       local subTopic = subscribeTopicFor(hexid)
-      local subOk, subErr = pcall(function()
-        client:subscribe(subTopic, 0)
-      end)
-      if subOk then
-        infolog("Subscribed to " .. subTopic)
-        local cmdTopic = publishTopicFor(hexid)
-        local readPayload = buildReadPayload()
-        local pubOk, pubErr = pcall(function()
-          client:publish(cmdTopic, readPayload, 1, false)
-        end)
-        if pubOk then
-          infolog("Published initial read request → " .. cmdTopic)
-        else
-          warnlog("Initial read publish failed: " .. tostring(pubErr))
-        end
-        _lastPublishTime = now()
+      local okS, resS, _, msgS = pcall(function() return client:subscribe(subTopic, 0) end)
+      if okS and resS then
+        debuglog("Subscribed to " .. subTopic, dbg)
+        local okP = pcall(function() return client:publish(publishTopicFor(hexid), buildReadPayload(), 1, false) end)
+        if okP then _lastPublishTime = now() end
       else
-        warnlog("Subscribe failed: " .. tostring(subErr))
+        warnlog("Subscribe failed: " .. tostring(okS and msgS or resS))
       end
     else
       _mqttConnected = false
       if not _connectErrorLogged then
-        warnlog("MQTT connection refused or failed (status=" .. tostring(status) .. ")")
+        warnlog("MQTT connection refused: " .. tostring(text) .. " (rc=" .. tostring(rc) .. ")")
         _connectErrorLogged = true
       end
     end
   end
 
-  -- ── ON_MESSAGE callback ────────────────────────────────────────────────────
+  client.ON_DISCONNECT = function(success, rc, text)
+    _mqttConnected = false
+    if not success then debuglog("ON_DISCONNECT: " .. tostring(text) .. " (rc=" .. tostring(rc) .. ")", dbg) end
+  end
+
   client.ON_MESSAGE = function(mid, topic, payload)
-    infolog("ON_MESSAGE received on " .. tostring(topic) .. " (len=" .. tostring(payload and #payload or 0) .. ")")
+    _lastMessageTime = now()
+    debuglog("message on " .. tostring(topic) .. " (" .. tostring(payload and #payload or 0) .. " bytes)", dbg)
     local decoded, err = R.ParsePayload(payload, false)
     if decoded then
       _latestStatus = decoded
@@ -443,37 +579,24 @@ local function initMqttClient(hexid, dbg)
     end
   end
 
-  -- ── Connect ───────────────────────────────────────────────────────────────
-  local connOk, connErr = pcall(function()
-    client:connect(AWS_HOSTNAME, MQTT_PORT, MQTT_KEEPALIVE)
-  end)
-  if not connOk then
-    warnlog("client:connect failed: " .. tostring(connErr))
+  local connOk, res, _, msg = pcall(function() return client:connect(C.aws_hostname, C.mqtt_port, C.mqtt_keepalive) end)
+  _mqttClient = client
+  if not connOk or res == nil then
+    dropClient("connect failed: " .. tostring(connOk and msg or res), dbg)
     return false
   end
-
-  _mqttClient = client
-  debuglog("MQTT client created and connect initiated", dbg)
   return true
 end
 
--- Send a read-request to the device over MQTT.
--- Returns true on success, false on failure.
+-- Send a read-request to the device over MQTT. Returns true on success.
 local function publishReadRequest(hexid, dbg)
-  if not _mqttClient or not _mqttConnected then
-    debuglog("publishReadRequest: client not connected, skipping", dbg)
+  if not _mqttClient or not _mqttConnected then return false end
+  local ok, res, _, msg = pcall(function() return _mqttClient:publish(publishTopicFor(hexid), buildReadPayload(), 1, false) end)
+  if not ok or res == nil then
+    dropClient("publish failed: " .. tostring(ok and msg or res), dbg)
     return false
   end
-  local topic   = publishTopicFor(hexid)
-  local payload = buildReadPayload()
-  local ok, err = pcall(function()
-    _mqttClient:publish(topic, payload, 1, false)
-  end)
-  if not ok then
-    warnlog("publish failed: " .. tostring(err))
-    return false
-  end
-  debuglog("Published read request → " .. topic, dbg)
+  debuglog("Published read request", dbg)
   _lastPublishTime = now()
   return true
 end
@@ -483,23 +606,19 @@ end
 -- value : integer value to write
 -- Returns true on success.
 function R.WriteRegister(reg, value)
-  local unit_id = sec and sec.unit_id
-  local hexid   = deriveHexId(unit_id)
+  local hexid = deriveHexId(sec and sec.unit_id)
   if not hexid then return false end
   if not _mqttClient or not _mqttConnected then
     warnlog("WriteRegister: MQTT client not connected")
     return false
   end
-  local topic   = publishTopicFor(hexid)
-  local payload = buildWritePayload(reg, value)
-  local ok, err = pcall(function()
-    _mqttClient:publish(topic, payload, 0, false)
-  end)
-  if not ok then
-    warnlog("WriteRegister publish failed: " .. tostring(err))
+  local ok, res, _, msg = pcall(function() return _mqttClient:publish(publishTopicFor(hexid), buildWritePayload(reg, value), 0, false) end)
+  if not ok or res == nil then
+    warnlog("WriteRegister publish failed: " .. tostring(ok and msg or res))
     return false
   end
   infolog("WriteRegister reg=" .. reg .. " val=" .. value)
+  _lastPublishTime = 0               -- read back the new state on the next cycle
   return true
 end
 
@@ -512,7 +631,7 @@ end
 --
 -- The device returns a JSON object with a "modbusVal" key containing a flat
 -- array of register values.  The array is zero-indexed; register address N
--- maps to array index (N - BASE_REG).
+-- maps to array index (N - 1).
 --
 -- Returns (decoded_table, nil) on success.
 -- Returns (nil, error_string) on failure.
@@ -525,22 +644,12 @@ function R.ParsePayload(payload, dbg)
   end
 
   -- ── JSON decode ───────────────────────────────────────────────────────────
-  local jsonLib = JSON or json
-  if not jsonLib then
-    local ok, lib = pcall(require, "json")
-    if ok and type(lib) == "table" then
-      jsonLib = lib
-    else
-      return nil, "no JSON library available"
-    end
-  end
-
-  local parsed, parseErr
-  local decodeOk = pcall(function()
-    parsed = jsonLib.decode(payload)
+  local parsed
+  local ok, err = pcall(function()
+    parsed = (json.pdecode and json.pdecode(payload)) or json.decode(payload)
   end)
-  if not decodeOk or type(parsed) ~= "table" then
-    return nil, "JSON decode failed: " .. tostring(parseErr or "unknown")
+  if not ok or type(parsed) ~= "table" then
+    return nil, "JSON decode failed: " .. tostring(err or "unknown")
   end
 
   local modbusVal = parsed["modbusVal"]
@@ -605,112 +714,116 @@ end
 -- =============================================================================
 
 -- Primary entry point called by the resident script on every wake-up cycle.
--- The resident script should sleep for RESIDENT_SLEEP_S seconds between calls.
+-- The resident script should sleep about 5 seconds between calls.
 --
 -- Responsibilities per cycle:
 --   1. Cache the debug flag once.
 --   2. Ensure the MQTT client exists and is looped (callbacks fired).
 --   3. Decide whether to send a read request (adaptive polling).
 --   4. Write any newly decoded status values to UserParams.
-function R.Resident_Poll()
+function R.Resident_Poll(config)
+
+  -- ── 0. Merge the resident script's config over the defaults ───────────────
+  if type(config) == "table" then
+    local merged = {}
+    for k, v in pairs(DEFAULTS) do merged[k] = v end
+    for k, v in pairs(config) do merged[k] = v end
+    C = merged
+  else
+    C = DEFAULTS
+  end
 
   -- ── 1. Cache debug flag once per cycle ───────────────────────────────────
-  local ok, dbgVal = pcall(isDebuggingEnabled)
+  local ok, dbgVal = pcall(isDebuggingEnabled, C.cbus_network, C.debug_param, C.debug)
   local dbg = ok and dbgVal or false
 
   -- ── 2. Derive hexid from secrets ──────────────────────────────────────────
   local unit_id = sec and sec.unit_id
   if not unit_id then
-    warnlog("sec.unit_id is not set — aborting poll")
+    setStatus("ERROR: secrets.reclaim.unit_id is not set", dbg)
     return
   end
-
   local hexid = deriveHexId(unit_id)
   if not hexid then return end
 
-  -- ── 3. Ensure MQTT client is initialised ─────────────────────────────────
+  -- ── 3. Ensure the MQTT client exists (with back-off after a failure) ─────
   if not _mqttClient then
-    local initOk = initMqttClient(hexid, dbg)
-    if not initOk then
-      warnlog("MQTT client initialisation failed — will retry next cycle")
-      return
-    end
+    if now() < _retryAt then return end
+    if not initMqttClient(hexid, dbg) then return end
   end
 
-  -- ── 4. Process MQTT callbacks (non-blocking) ─────────────────────────────
-  local loopOk, loopErr = pcall(function()
-    _mqttClient:loop(MQTT_LOOP_TIMEOUT_MS)
-  end)
+  -- ── 4. Process MQTT traffic and callbacks ────────────────────────────────
+  -- loop() returns nil, code, message when the connection is lost; it does not raise.
+  local loopOk, res, code, msg = pcall(function() return _mqttClient:loop(C.loop_timeout_ms) end)
   if not loopOk then
-    warnlog("client:loop error: " .. tostring(loopErr))
-    -- Reset client so next cycle attempts a reconnect.
-    _mqttClient  = nil
-    _mqttConnected = false
+    dropClient("loop error: " .. tostring(res), dbg)
+    return
+  end
+  if res == nil then
+    dropClient("connection lost: " .. tostring(msg) .. " (" .. tostring(code) .. ")", dbg)
     return
   end
 
-  -- ── 5. Adaptive polling — decide whether to send a read request ───────────
+  -- ── 5. Watchdog: connected but silent ────────────────────────────────────
   local interval = derivePollInterval(_pumpActive)
-  local elapsed  = now() - _lastPublishTime
-
-  if elapsed >= interval then
-    debuglog("Poll due (elapsed=" .. elapsed .. "s, interval=" .. interval .. "s)", dbg)
-    publishReadRequest(hexid, dbg)
-  else
-    debuglog("Poll skipped (elapsed=" .. elapsed .. "s, next in "
-             .. (interval - elapsed) .. "s)", dbg)
+  local quiet = now() - _lastMessageTime
+  if _mqttConnected and quiet > interval * C.watchdog_polls then
+    dropClient("no data for " .. quiet .. " s", dbg)
+    return
   end
-
-  -- ── 6. Write decoded status to UserParams ─────────────────────────────────
-  if _latestStatus == nil then
-    debuglog("No status received yet", dbg)
+  if not _mqttConnected and _mqttClient and now() - _connectedAt > 60 and quiet > 60 then
+    dropClient("not connected after 60 s", dbg)
     return
   end
 
+  -- ── 6. Adaptive polling: send a read request when due ────────────────────
+  if _mqttConnected and now() - _lastPublishTime >= interval then
+    publishReadRequest(hexid, dbg)
+  end
+
+  -- ── 7. Write decoded status to User Parameters ───────────────────────────
+  if _latestStatus == nil then return end
   local st = _latestStatus
   _latestStatus = nil   -- consume: only write each payload once
+  _failCount = 0        -- a message arrived, so the connection is healthy
+  setStatus("OK", dbg)
 
-  -- Update pump state for next adaptive poll calculation.
   _pumpActive = (st.pump == 1)
 
-  -- Scalar sensor values.
-  safeSetUserParam(CBUS_NETWORK, PARAM_MAP.tank_temp,    st.tank_temp,    dbg)
-  safeSetUserParam(CBUS_NETWORK, PARAM_MAP.ambient_temp, st.ambient_temp, dbg)
-  safeSetUserParam(CBUS_NETWORK, PARAM_MAP.outlet_temp,  st.outlet_temp,  dbg)
-  safeSetUserParam(CBUS_NETWORK, PARAM_MAP.inlet_temp,   st.inlet_temp,   dbg)
-  safeSetUserParam(CBUS_NETWORK, PARAM_MAP.power_w,      st.power_w,      dbg)
-  safeSetUserParam(CBUS_NETWORK, PARAM_MAP.current_a,    st.current_a,    dbg)
-  safeSetUserParam(CBUS_NETWORK, PARAM_MAP.pump,         st.pump,         dbg)
-  safeSetUserParam(CBUS_NETWORK, PARAM_MAP.boost,        st.boost,        dbg)
-  safeSetUserParam(CBUS_NETWORK, PARAM_MAP.comp_speed,   st.comp_speed,   dbg)
-  safeSetUserParam(CBUS_NETWORK, PARAM_MAP.comp_hours,   st.comp_hours,   dbg)
-  safeSetUserParam(CBUS_NETWORK, PARAM_MAP.comp_starts,  st.comp_starts,  dbg)
+  -- Thermal model (Tank Insights). The inlet sensor is used as mains temperature when it reads 5-30 C.
+  local coldTemp = (st.inlet_temp and st.inlet_temp >= 5 and st.inlet_temp <= 30) and st.inlet_temp or C.cold_water_c
+  st.tank_energy   = calcStoredEnergy(st.tank_temp, coldTemp, C.tank_capacity_l)
+  st.tank_soc      = calcTankSOC(st.tank_temp, coldTemp, C.tank_target_c)
+  st.est_cop       = calcEstimatedCOP(st.ambient_temp, st.outlet_temp, _pumpActive, st.power_w)
+  st.heat_output   = calcThermalHeatOutput(st.power_w, st.est_cop, _pumpActive)
+  st.reheat_time   = calcReheatTime(st.tank_temp, C.tank_target_c, st.heat_output, C.tank_capacity_l)
+  st.hot_water_vol = calcHotWaterVolume(st.tank_temp, coldTemp, C.tank_capacity_l)
+  st.shower_mins   = calcShowerMins(st.hot_water_vol, C.shower_flow_lpm)
 
-  -- Mode — write the human-readable label rather than the raw code.
-  safeSetUserParam(CBUS_NETWORK, PARAM_MAP.mode, st.mode_label, dbg)
+  local fields = { "tank_temp", "ambient_temp", "outlet_temp", "inlet_temp", "power_w", "current_a", "pump", "boost",
+                   "comp_speed", "comp_hours", "comp_starts", "tank_energy", "tank_soc", "est_cop", "heat_output",
+                   "reheat_time", "hot_water_vol", "shower_mins" }
+  for _, f in ipairs(fields) do setIfChanged(paramFor(f), st[f], dbg) end
+  setIfChanged(paramFor("mode"), st.mode_label, dbg)          -- the label, not the raw code
 
-  -- Timestamp.
-  safeSetUserParam(CBUS_NETWORK, "ReclaimHW_LastUpdated", formatTimestamp(now()), dbg)
+  -- LastUpdated says when data last arrived, so it is written each time (at most once a poll).
+  safeSetUserParam(C.cbus_network, C.last_updated_param, formatTimestamp(now()), dbg)
 
-  -- ── 7. Debug summary table ────────────────────────────────────────────────
   if dbg then
-    local summary = {
-      tank_temp    = tostring(st.tank_temp)    .. " °C",
-      ambient_temp = tostring(st.ambient_temp) .. " °C",
-      outlet_temp  = tostring(st.outlet_temp)  .. " °C",
-      inlet_temp   = tostring(st.inlet_temp)   .. " °C",
-      power_w      = tostring(st.power_w)      .. " W",
-      current_a    = tostring(st.current_a)    .. " A",
-      pump         = st.pump == 1 and "Active" or "Idle",
-      boost        = st.boost == 1 and "On"     or "Off",
-      mode         = tostring(st.mode_label),
-      comp_speed   = tostring(st.comp_speed)   .. " RPM",
-      comp_hours   = tostring(st.comp_hours),
-      comp_starts  = tostring(st.comp_starts),
-    }
+    local summary = {}
+    for _, f in ipairs(fields) do summary[f] = tostring(st[f]) end
+    summary.mode = tostring(st.mode_label)
     log("RECLAIM [DBG]:\n" .. buildDebugTable(summary, "Reclaim HW Status"))
   end
 end
+
+-- For tests and diagnostics.
+function R._state()
+  return { connected = _mqttConnected, client = _mqttClient ~= nil, fail = _failCount, retry_at = _retryAt,
+           last_message = _lastMessageTime, last_publish = _lastPublishTime, status = _lastStatus }
+end
+
+return R
 
 
 -- =============================================================================

@@ -1,28 +1,33 @@
 -- =============================================================================
 -- RECLAIM ENERGY HOT WATER — RESIDENT POLL SCRIPT
 -- =============================================================================
--- Platform : Clipsal C-Bus 5500AC (LogicMachine OEM), Lua 5.1
--- File     : script_resident_poll.lua
--- Purpose  : Thin resident wrapper.  Load this file as a LogicMachine
---            "Resident script" with Sleep = 5 seconds.
---
--- Prerequisites:
---   1. user_library_reclaim.lua loaded in the "User library" slot — this
---      makes the global `reclaim` table available.
---   2. secrets.reclaim populated in user.secrets (see README.md).
---   3. AWS certificate files uploaded to /data/ftp/ on the 5500AC.
+-- Platform : Schneider SpaceLogic C-Bus Application Controller (5500AC / 5500NAC), Lua 5.1
+-- File     : script_resident_poll.lua   (resident script, sleep 5 s)
+-- Needs    : the user library user.reclaim (user_library_reclaim.lua 1.3.0 or later), secrets.reclaim in user.secrets, and the
+--            three certificate files on the controller (see README).
+-- Version  : 1.3.0 (2026-12-31)  - all settings live here; anything left out uses the library default.
 -- =============================================================================
 
--- Guard: if the library has not loaded yet (e.g. boot race), skip this cycle
--- rather than raising an unhandled error.
+local loaded = require("user.reclaim")
+local reclaim = (type(loaded) == "table" and loaded) or _G.reclaim
 if type(reclaim) ~= "table" or type(reclaim.Resident_Poll) ~= "function" then
-  log("RECLAIM [WARN]: user_library_reclaim not loaded yet — skipping cycle")
+  log("RECLAIM [WARN]: user.reclaim did not load (" .. tostring(loaded) .. ") - check the library script")
   return
 end
 
--- Delegate everything to the library module.
-reclaim.Resident_Poll()
+local config = {
+  cbus_network    = "Ethernet",   -- network name of the User Parameters
+  debug_param     = "Debug",      -- boolean User Parameter for verbose logging
+  -- Tank and shower model (defaults: Reclaim / Sanden 315 L, 60 C target, 42 C shower at 8 L/min)
+  tank_capacity_l = 315,
+  tank_target_c   = 60.0,
+  shower_temp_c   = 42.0,
+  shower_flow_lpm = 8.0,
+  -- Polling (seconds): read requests while the compressor runs / while idle
+  poll_active_s   = 30,
+  poll_idle_s     = 60,
+  -- Optional: rename or skip any output, e.g. params = { current_a = false, tank_temp = "HW_TankTemp" }
+  params          = {},
+}
 
--- =============================================================================
--- End of script_resident_poll.lua
--- =============================================================================
+reclaim.Resident_Poll(config)

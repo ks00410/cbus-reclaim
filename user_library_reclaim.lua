@@ -3,12 +3,16 @@
 -- =============================================================================
 -- Platform : Clipsal C-Bus 5500AC (LogicMachine OEM), Lua 5.1
 -- Protocol : AWS IoT Core MQTT, mutual TLS, port 8883
--- Version  : 1.0.0
+-- Version  : 1.1.0 (2026-12-30)
 -- Author   : C-Bus Smart Home
 --
 -- File     : user_library_reclaim.lua
 -- Purpose  : Full library module. Load via LogicMachine "User library" slot.
 --            Exposes global table `reclaim` with entry point reclaim.Resident_Poll()
+--
+-- CHANGELOG:
+--   v1.1.0 (2026-12-30): Fixed modbusVal interleaved register parsing, 12-char MAC hexid derivation, and string network parameter.
+--   v1.0.0 (2025-01-01): Initial release.
 -- =============================================================================
 
 
@@ -17,6 +21,7 @@
 -- =============================================================================
 
 local mqtt = require('mosquitto')
+local sec = require('user.secrets').reclaim
 
 local R = {}
 reclaim = R   -- global registration so LogicMachine resident scripts can call reclaim.Resident_Poll()
@@ -26,8 +31,8 @@ reclaim = R   -- global registration so LogicMachine resident scripts can call r
 -- SECTION 2 — CONFIGURATION
 -- =============================================================================
 
--- C-Bus network address used for all UserParam reads/writes.
-local CBUS_NETWORK = 254
+-- C-Bus network number used for all UserParam reads/writes (0 = local).
+local CBUS_NETWORK = 0
 
 -- AWS IoT Core endpoint (ap-southeast-2 ATS endpoint for Reclaim).
 local AWS_HOSTNAME = "a254daig9zo2wn-ats.iot.ap-southeast-2.amazonaws.com"
@@ -62,7 +67,7 @@ local DEBUG_PARAM = "ReclaimHW_Debug"
 local POLL_INTERVAL_ACTIVE_S = 30
 
 -- When the system is idle, poll this often (seconds).
-local POLL_INTERVAL_IDLE_S = 300
+local POLL_INTERVAL_IDLE_S = 60
 
 -- Resident script sleep interval (seconds). The poll logic inside the loop
 -- decides whether to actually fire a read request on each wake-up.
@@ -200,16 +205,17 @@ end
 --   missing param → warns once per param per session, then is silent
 local function safeSetUserParam(network, name, value, dbg)
   if value == nil then return end
-  local ok, err = pcall(SetUserParam, network, name, value)
+  local net = network or CBUS_NETWORK
+  local ok, err = pcall(SetUserParam, net, name, tostring(value))
   if not ok then
-    local key = tostring(network) .. ":" .. tostring(name)
+    local key = tostring(net) .. ":" .. tostring(name)
     if not _missingParamWarned[key] then
-      warnlog("UserParam '" .. name .. "' does not exist on network "
-              .. tostring(network) .. " – skipping write")
+      warnlog("UserParam '" .. tostring(name) .. "' does not exist on network "
+              .. tostring(net) .. " – skipping write")
       _missingParamWarned[key] = true
     end
   else
-    debuglog("  SET " .. name .. " = " .. tostring(value), dbg)
+    debuglog("  SET " .. tostring(name) .. " = " .. tostring(value), dbg)
   end
 end
 
@@ -228,28 +234,60 @@ local function toSignedShort(val)
   return val
 end
 
--- Derive the 14-character hex device ID from a 17-digit unit_id string.
--- The unit_id is treated as a decimal integer, converted to hex, and the
--- first HEXID_LENGTH characters are taken. Returns nil on error.
+-- Arbitrary-precision decimal string to hex converter for 32-bit Lua engines.
+local function decimalStringToHex(dec_str)
+  dec_str = tostring(dec_str):match("^%s*(.-)%s*$")
+  if #dec_str == 12 and dec_str:match("^[0-9a-fA-F]+$") then
+    return dec_str:lower()
+  end
+  local digits = {}
+  for i = 1, #dec_str do
+    local d = tonumber(dec_str:sub(i, i))
+    if not d then return nil end
+    digits[i] = d
+  end
+  local hex = {}
+  while #digits > 0 do
+    local rem = 0
+    local next_digits = {}
+    for i = 1, #digits do
+      local cur = rem * 10 + digits[i]
+      local q = math.floor(cur / 16)
+      rem = cur % 16
+      if #next_digits > 0 or q > 0 then
+        next_digits[#next_digits + 1] = q
+      end
+    end
+    hex[#hex + 1] = string.format("%x", rem)
+    digits = next_digits
+  end
+  local res = {}
+  for i = #hex, 1, -1 do
+    res[#res + 1] = hex[i]
+  end
+  return table.concat(res)
+end
+
+-- Derive the 12-character hex device ID (MAC address) from a 17-digit unit_id string.
+-- The 17-digit decimal number converts to a 14-hex-digit string (12-char MAC + 2-char checksum).
+-- The MQTT topic requires the 12-char MAC prefix without the checksum suffix.
 local function deriveHexId(unit_id)
   if unit_id == nil or unit_id == "" then
     warnlog("unit_id is not configured in secrets.reclaim")
     return nil
   end
-  -- Lua 5.1 lacks 64-bit integer arithmetic; use string.format with a split
-  -- approach to avoid integer overflow on 17-digit numbers.
-  -- The hexid is simply the decimal string padded to hex without full 64-bit
-  -- conversion — we use tonumber() which on LM builds handles up to 2^53.
-  local n = tonumber(unit_id)
-  if n == nil then
-    warnlog("unit_id '" .. unit_id .. "' is not a valid number")
+  local hex = decimalStringToHex(unit_id)
+  if not hex then
+    warnlog("unit_id '" .. tostring(unit_id) .. "' is not a valid number")
     return nil
   end
-  local hex = string.format("%x", n)
-  if #hex < HEXID_LENGTH then
-    hex = string.rep("0", HEXID_LENGTH - #hex) .. hex
+  if #hex >= 14 then
+    return hex:sub(1, 12)
+  elseif #hex >= 12 then
+    return hex:sub(1, 12)
+  else
+    return hex
   end
-  return hex:sub(1, HEXID_LENGTH)
 end
 
 -- Return the MQTT subscribe topic for this device.
@@ -333,11 +371,10 @@ end
 -- Creates _mqttClient and registers ON_CONNECT / ON_MESSAGE handlers.
 -- Called once from Resident_Poll on the first cycle (or after disconnect).
 local function initMqttClient(hexid, dbg)
-  if not secrets or not secrets.reclaim then
-    warnlog("secrets.reclaim is not defined — cannot initialise MQTT client")
+  if not sec or not sec.unit_id then
+    warnlog("sec.unit_id is not defined — cannot initialise MQTT client")
     return false
   end
-  local sec = secrets.reclaim
 
   debuglog("Initialising MQTT client id=" .. MQTT_CLIENT_ID, dbg)
 
@@ -369,6 +406,17 @@ local function initMqttClient(hexid, dbg)
       end)
       if subOk then
         infolog("Subscribed to " .. subTopic)
+        local cmdTopic = publishTopicFor(hexid)
+        local readPayload = buildReadPayload()
+        local pubOk, pubErr = pcall(function()
+          client:publish(cmdTopic, readPayload, 1, false)
+        end)
+        if pubOk then
+          infolog("Published initial read request → " .. cmdTopic)
+        else
+          warnlog("Initial read publish failed: " .. tostring(pubErr))
+        end
+        _lastPublishTime = now()
       else
         warnlog("Subscribe failed: " .. tostring(subErr))
       end
@@ -383,8 +431,7 @@ local function initMqttClient(hexid, dbg)
 
   -- ── ON_MESSAGE callback ────────────────────────────────────────────────────
   client.ON_MESSAGE = function(mid, topic, payload)
-    debuglog("ON_MESSAGE topic=" .. tostring(topic)
-             .. " len=" .. tostring(payload and #payload or 0), false)
+    infolog("ON_MESSAGE received on " .. tostring(topic) .. " (len=" .. tostring(payload and #payload or 0) .. ")")
     local decoded, err = R.ParsePayload(payload, false)
     if decoded then
       _latestStatus = decoded
@@ -417,7 +464,7 @@ local function publishReadRequest(hexid, dbg)
   local topic   = publishTopicFor(hexid)
   local payload = buildReadPayload()
   local ok, err = pcall(function()
-    _mqttClient:publish(topic, payload, 0, false)
+    _mqttClient:publish(topic, payload, 1, false)
   end)
   if not ok then
     warnlog("publish failed: " .. tostring(err))
@@ -433,7 +480,7 @@ end
 -- value : integer value to write
 -- Returns true on success.
 function R.WriteRegister(reg, value)
-  local unit_id = secrets and secrets.reclaim and secrets.reclaim.unit_id
+  local unit_id = sec and sec.unit_id
   local hexid   = deriveHexId(unit_id)
   if not hexid then return false end
   if not _mqttClient or not _mqttConnected then
@@ -477,7 +524,12 @@ function R.ParsePayload(payload, dbg)
   -- ── JSON decode ───────────────────────────────────────────────────────────
   local jsonLib = JSON or json
   if not jsonLib then
-    return nil, "no JSON library available"
+    local ok, lib = pcall(require, "json")
+    if ok and type(lib) == "table" then
+      jsonLib = lib
+    else
+      return nil, "no JSON library available"
+    end
   end
 
   local parsed, parseErr
@@ -495,13 +547,27 @@ function R.ParsePayload(payload, dbg)
 
   debuglog("ParsePayload: modbusVal array length=" .. #modbusVal, dbg)
 
+  -- ── Build register lookup map ─────────────────────────────────────────────
+  -- The device returns modbusVal as an interleaved [reg, val, reg, val, ...] array
+  -- or for write acknowledgements, as a single [val] associated with modbusReg.
+  local rawRegisters = {}
+  if parsed["messageId"] == "read" and parsed["modbusReg"] == 1 then
+    for i = 1, #modbusVal, 2 do
+      local r = modbusVal[i]
+      local v = modbusVal[i + 1]
+      if r and v then
+        rawRegisters[r] = v
+      end
+    end
+  elseif parsed["messageId"] == "write" and parsed["modbusReg"] then
+    rawRegisters[parsed["modbusReg"]] = modbusVal[1]
+  end
+
   -- ── Register extraction ───────────────────────────────────────────────────
   local status = {}
 
   for reg, meta in pairs(REGISTER_MAP) do
-    -- Convert from 1-based Modbus register address to 0-based array index.
-    local idx = reg - BASE_REG + 1   -- Lua arrays are 1-based
-    local raw = modbusVal[idx]
+    local raw = rawRegisters[reg]
     if raw ~= nil then
       local val = tonumber(raw)
       if val ~= nil then
@@ -550,9 +616,9 @@ function R.Resident_Poll()
   local dbg = ok and dbgVal or false
 
   -- ── 2. Derive hexid from secrets ──────────────────────────────────────────
-  local unit_id = secrets and secrets.reclaim and secrets.reclaim.unit_id
+  local unit_id = sec and sec.unit_id
   if not unit_id then
-    warnlog("secrets.reclaim.unit_id is not set — aborting poll")
+    warnlog("sec.unit_id is not set — aborting poll")
     return
   end
 

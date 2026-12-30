@@ -12,7 +12,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), follow
 ### Changed
 - No `INFO` log line for every message (it is a debug line now).
 - Values are written only when they change, and again every 10 minutes. `ReclaimHW_LastUpdated` is still written with every message.
-- The MQTT client id is `reclaim-cbus-<unit>` (was `reclaim-cbus` for everyone, which clashes if two homes use this with the same broker).
+- The MQTT client id can be set with `mqtt_client_id` (default `reclaim-cbus`, as before). It must be unique per installation.
 - All settings can be set in the resident script's `config` table: tank size and target, cold water, shower temperature and flow, the COP model, poll intervals, the network name, and any User Parameter name (`params = { current_a = false }` skips one). The library defaults are the 1.2.0 values.
 - The library returns its module, so `local reclaim = require("user.reclaim")` works as well as the global.
 ### Tests

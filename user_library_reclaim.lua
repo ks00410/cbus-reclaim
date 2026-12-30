@@ -48,7 +48,7 @@ local DEFAULTS = {
   aws_hostname         = "a254daig9zo2wn-ats.iot.ap-southeast-2.amazonaws.com",   -- Reclaim's AWS IoT Core endpoint (all units)
   mqtt_port            = 8883,
   mqtt_keepalive       = 60,           -- seconds
-  mqtt_client_id       = nil,          -- nil = "reclaim-cbus-" .. hexid (unique per unit). Must be unique per installation.
+  mqtt_client_id       = "reclaim-cbus", -- must be unique per installation; kept as 1.2.0 had it (the AWS policy may restrict ids)
   poll_active_s        = 30,           -- read request while the compressor runs
   poll_idle_s          = 60,           -- read request while idle
   watchdog_polls       = 3,            -- reconnect when no message arrives for this many poll intervals
@@ -525,7 +525,7 @@ local function initMqttClient(hexid, dbg)
     setStatus("ERROR: secrets.reclaim.unit_id is not set", dbg)
     return false
   end
-  local client_id = C.mqtt_client_id or ("reclaim-cbus-" .. hexid)
+  local client_id = C.mqtt_client_id or "reclaim-cbus"
   debuglog("Initialising MQTT client id=" .. client_id, dbg)
   setStatus("Connecting", dbg)
 

@@ -60,8 +60,8 @@ local READ_REG = 1
 -- Value sent in the modbusVal field of a read request (triggers a full dump).
 local READ_VAL = 1
 
--- UserParam name used to enable verbose debug logging.
-local DEBUG_PARAM = "ReclaimHW_Debug"
+-- UserParam name used to enable verbose debug logging (global Debug parameter 0/250/65535).
+local DEBUG_PARAM = "Debug"
 
 -- When the compressor pump is active, poll this often (seconds).
 local POLL_INTERVAL_ACTIVE_S = 30
@@ -164,13 +164,16 @@ local _connectErrorLogged = false
 -- SECTION 5 — LOGGING HELPERS
 -- =============================================================================
 
--- Returns true when the ReclaimHW_Debug UserParam is set to a truthy value.
--- The result is cached by the caller once per poll; never call this from inside
--- a hot loop.
-local function isDebuggingEnabled()
-  local ok, val = pcall(GetUserParam, CBUS_NETWORK, DEBUG_PARAM)
-  if not ok then return false end
-  return toboolean(val)
+-- Returns true when the global Debug UserParam (0/250/65535) is set to a truthy value.
+local function isDebuggingEnabled(network, custom_debug_param, explicit_debug)
+  if explicit_debug == true then return true end
+  local net = network or CBUS_NETWORK or 0
+  local param_name = custom_debug_param or DEBUG_PARAM
+  local ok, val = pcall(GetUserParam, net, param_name)
+  if ok and val ~= nil then
+    return val == true or val == 1 or val == "1" or val == "true"
+  end
+  return false
 end
 
 -- Write a debug-level log line only when debug logging is enabled.

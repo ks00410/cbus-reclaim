@@ -3,6 +3,10 @@
 All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), following [Semantic Versioning](https://semver.org/).
 
+## [1.3.2] - 2026-12-31
+### Changed
+- **Mains water temperature is a fixed 18 °C by default** (`cold_water_c`, set in the resident script). The heat pump inlet sensor was used as mains whenever it read 5-30 °C, but on this unit it reads tank or loop water: 23 °C idle and 49-50 °C while heating (2026-12-31). The idle reading made the charge, stored energy, litres and shower minutes depend on that sensor. `use_inlet_as_mains = true` restores the old behaviour for installs where it really measures mains. 18 °C matches r5e/ha-reclaim-tank-insights.
+
 ## [1.3.1] - 2026-12-31
 ### Fixed
 - 1.3.0 never connected on the controller. The "not connected after 60 s" check counted from 0 on a fresh start, so it dropped every new connection on its first loop, before the TLS handshake with AWS could finish. It now counts from when the connect started. The offline test broker connected on the first loop, so the tests missed it; a test with a slow connect is added.

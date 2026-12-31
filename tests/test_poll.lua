@@ -103,6 +103,20 @@ T = T + 5
 R.Resident_Poll({ status_param = "ReclaimHW_Status", params = { tank_temp = "HW_Tank", current_a = false } })
 check(params.HW_Tank == 55, "params override renames an output")
 
+-- 7b. mains: fixed 18 C by default, the inlet sensor (20 C in the payload) only when use_inlet_as_mains is set
+params = {}
+local cfgFixed = { status_param = "ReclaimHW_Status", rewrite_after_s = 0 }   -- rewrite every time, so the earlier cache does not hide it
+R.Resident_Poll(cfgFixed); T = T + 61
+R.Resident_Poll(cfgFixed); T = T + 5
+R.Resident_Poll(cfgFixed)
+check(params.ReclaimHW_TankSOC == R.calcTankSOC(55, 18, 60), "SOC uses 18 C mains by default (" .. tostring(params.ReclaimHW_TankSOC) .. ")")
+params = {}
+local cfgInlet = { status_param = "ReclaimHW_Status", use_inlet_as_mains = true, rewrite_after_s = 0 }
+R.Resident_Poll(cfgInlet); T = T + 61
+R.Resident_Poll(cfgInlet); T = T + 5
+R.Resident_Poll(cfgInlet)
+check(params.ReclaimHW_TankSOC == R.calcTankSOC(55, 20, 60), "use_inlet_as_mains uses the inlet sensor (" .. tostring(params.ReclaimHW_TankSOC) .. ")")
+
 -- 8. thermal model sanity (defaults)
 check(R.calcTankSOC(60, 15, 60) == 100 and R.calcTankSOC(15, 15, 60) == 0, "SOC 0 to 100 between cold and target")
 check(math.abs(R.calcStoredEnergy(55, 15, 315) - 14.64) < 0.02, "stored energy 315 L, 15 to 55 C = 14.64 kWh (" .. R.calcStoredEnergy(55, 15, 315) .. ")")

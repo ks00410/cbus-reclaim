@@ -5,7 +5,7 @@
 -- File     : script_resident_poll.lua   (resident script, sleep 5 s)
 -- Needs    : the user library user.reclaim (user_library_reclaim.lua 1.3.0 or later), secrets.reclaim in user.secrets, and the
 --            three certificate files on the controller (see README).
--- Version  : 1.3.0 (2026-12-31)  - all settings live here; anything left out uses the library default.
+-- Version  : 1.3.2 (2026-12-31)  - all settings live here; anything left out uses the library default.
 -- =============================================================================
 
 local loaded = require("user.reclaim")
@@ -21,6 +21,7 @@ local config = {
   -- Tank and shower model (defaults: Reclaim / Sanden 315 L, 60 C target, 42 C shower at 8 L/min)
   tank_capacity_l = 315,
   tank_target_c   = 60.0,
+  cold_water_c    = 18.0,         -- mains water temperature; the inlet sensor reads tank water, so a fixed value is used
   shower_temp_c   = 42.0,
   shower_flow_lpm = 8.0,
   -- Polling (seconds): read requests while the compressor runs / while idle

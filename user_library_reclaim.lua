@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Platform : Clipsal C-Bus 5500AC (LogicMachine OEM), Lua 5.1
 -- Protocol : AWS IoT Core MQTT, mutual TLS, port 8883
--- Version  : 1.3.1 (2026-12-31)
+-- Version  : 1.3.2 (2026-12-31)
 -- Author   : C-Bus Smart Home
 --
 -- File     : user_library_reclaim.lua
@@ -11,6 +11,9 @@
 --            Exposes global table `reclaim` with entry point reclaim.Resident_Poll()
 --
 -- CHANGELOG:
+--   v1.3.2 (2026-12-31): mains temperature is a fixed 18 C by default (cold_water_c). The heat pump inlet sensor is not mains on
+--                        Reclaim units (23 C idle, 49-50 C while heating), so using it skewed every derived figure. use_inlet_as_mains
+--                        turns the old behaviour back on.
 --   v1.3.1 (2026-12-31): FIX (1.3.0): the 'not connected after 60 s' check counted from 0 on a fresh start, so it dropped every
 --                        new connection on its first loop and never let one finish. It now counts from when the connect started.
 --   v1.3.0 (2026-12-31): FIX: the integration went silent after the broker dropped the connection (seen 2026-12-31 03:17, no data for
@@ -59,7 +62,9 @@ local DEFAULTS = {
   -- tank model (Reclaim / Sanden 315 L by default)
   tank_capacity_l      = 315,
   tank_target_c        = 60.0,
-  cold_water_c         = 15.0,         -- used when the inlet sensor is outside 5-30 C
+  cold_water_c         = 18.0,         -- mains water temperature (as r5e/ha-reclaim-tank-insights). 1.3.2: was 15 and the inlet sensor
+  use_inlet_as_mains   = false,        -- true = use the heat pump inlet sensor (5-30 C) as mains. Off: on Reclaim units it reads tank
+                                       -- or loop water (23 C idle, 49-50 C heating on 2026-12-31), not mains
   shower_temp_c        = 42.0,
   shower_flow_lpm      = 8.0,
   nominal_heat_kw      = 4.5,
@@ -792,8 +797,9 @@ function R.Resident_Poll(config)
 
   _pumpActive = (st.pump == 1)
 
-  -- Thermal model (Tank Insights). The inlet sensor is used as mains temperature when it reads 5-30 C.
-  local coldTemp = (st.inlet_temp and st.inlet_temp >= 5 and st.inlet_temp <= 30) and st.inlet_temp or C.cold_water_c
+  -- Thermal model (Tank Insights). Mains temperature is cold_water_c (fixed) unless use_inlet_as_mains is set.
+  local coldTemp = C.cold_water_c
+  if C.use_inlet_as_mains and st.inlet_temp and st.inlet_temp >= 5 and st.inlet_temp <= 30 then coldTemp = st.inlet_temp end
   st.tank_energy   = calcStoredEnergy(st.tank_temp, coldTemp, C.tank_capacity_l)
   st.tank_soc      = calcTankSOC(st.tank_temp, coldTemp, C.tank_target_c)
   st.est_cop       = calcEstimatedCOP(st.ambient_temp, st.outlet_temp, _pumpActive, st.power_w)

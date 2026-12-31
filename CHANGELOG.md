@@ -3,6 +3,10 @@
 All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), following [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-31
+### Fixed
+- 1.3.0 never connected on the controller. The "not connected after 60 s" check counted from 0 on a fresh start, so it dropped every new connection on its first loop, before the TLS handshake with AWS could finish. It now counts from when the connect started. The offline test broker connected on the first loop, so the tests missed it; a test with a slow connect is added.
+
 ## [1.3.0] - 2026-12-31
 ### Fixed
 - **The integration went silent after the broker connection dropped.** On 2026-12-31 the router restarted at 03:18 (a UniFi firmware update). Reclaim's last message arrived at 03:17 and nothing was written or logged for the next 7 hours. lua-mosquitto's `loop()` does not raise an error when the connection is lost; it returns `nil, code, message` and calls `ON_DISCONNECT`. Neither was handled, so the script kept looping on a dead client.

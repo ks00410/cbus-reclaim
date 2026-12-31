@@ -12,7 +12,7 @@ package.preload["user.secrets"] = function() return { reclaim = { unit_id = "253
 package.preload["json"] = function() return { pdecode = function(p) return p.__t end, decode = function(p) return p.__t end } end
 
 -- fake lua-mosquitto with the real return conventions (true | nil, code, message) and callbacks
-local clients, broker = {}, { up = true, reply = true }
+local clients, broker = {}, { up = true, reply = true, slow = 0 }
 local function payload()
   return { __t = { messageId = "read", modbusReg = 1,
     modbusVal = { 79, 110, 200, 1, 213, 58, 214, 20, 218, 25, 225, 900, 226, 3500, 40964, 7, 40990, 0, 222, 1730, 223, 928, 219, 3000 } } }
@@ -28,7 +28,10 @@ package.preload["mosquitto"] = function()
     function c:disconnect() self.connected = false return true end
     function c:destroy() self.destroyed = true end
     function c:loop()
-      if self.pending then self.pending = false; if broker.up then self.connected = true; self.ON_CONNECT(true, 0, "connection accepted") end end
+      if self.pending then
+        if broker.slow > 0 then broker.slow = broker.slow - 1 else
+          self.pending = false; if broker.up then self.connected = true; self.ON_CONNECT(true, 0, "connection accepted") end end
+      end
       if self.connected and not broker.up then self.connected = false; self.ON_DISCONNECT(false, 7, "unexpected disconnect"); return nil, 7, "The connection was lost." end
       if self.connected and self.reply_due then self.reply_due = false; self.ON_MESSAGE(1, "t", payload()) end
       return true
@@ -42,6 +45,11 @@ local fails = 0
 local function check(cond, m) if not cond then fails = fails + 1; print("FAIL: " .. m) else print("ok:   " .. m) end end
 local cfg = { status_param = "ReclaimHW_Status" }
 local function tick(n, dt) for _ = 1, n do R.Resident_Poll(cfg); T = T + (dt or 5) end end
+
+-- 0. 1.3.0 bug: a connection that takes a few loops to complete must not be dropped (the 60 s allowance counts from connect)
+broker.slow = 4                         -- the broker answers on the 5th loop (about 20 s)
+tick(3)
+check(#clients == 1 and not clients[1].destroyed, "a slow connect is not dropped on its first loops (" .. #clients .. " clients)")
 
 -- 1. connects, reads, writes values and status OK
 tick(3)

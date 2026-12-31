@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Platform : Clipsal C-Bus 5500AC (LogicMachine OEM), Lua 5.1
 -- Protocol : AWS IoT Core MQTT, mutual TLS, port 8883
--- Version  : 1.3.0 (2026-12-31)
+-- Version  : 1.3.1 (2026-12-31)
 -- Author   : C-Bus Smart Home
 --
 -- File     : user_library_reclaim.lua
@@ -11,6 +11,8 @@
 --            Exposes global table `reclaim` with entry point reclaim.Resident_Poll()
 --
 -- CHANGELOG:
+--   v1.3.1 (2026-12-31): FIX (1.3.0): the 'not connected after 60 s' check counted from 0 on a fresh start, so it dropped every
+--                        new connection on its first loop and never let one finish. It now counts from when the connect started.
 --   v1.3.0 (2026-12-31): FIX: the integration went silent after the broker dropped the connection (seen 2026-12-31 03:17, no data for
 --                        7 hours, nothing logged). lua-mosquitto's loop() does not raise on a lost connection: it returns nil, code, message
 --                        and calls ON_DISCONNECT, and neither was handled, so the script kept looping on a dead client. Now: loop()'s
@@ -179,7 +181,7 @@ local _connectErrorLogged = false
 local _failCount       = 0
 local _retryAt         = 0
 local _lastMessageTime = 0
-local _connectedAt     = 0
+local _connectedAt     = 0     -- when the current client was created (connect started), for the 'not connected' check
 
 -- Change-only writes: last value written per param and when.
 local _lastWritten, _lastWrittenAt = {}, {}
@@ -542,7 +544,6 @@ local function initMqttClient(hexid, dbg)
     if success then
       _mqttConnected = true
       _connectErrorLogged = false
-      _connectedAt = now()
       _lastMessageTime = now()        -- the watchdog counts from the connection
       infolog("Connected to AWS IoT Core")
       local subTopic = subscribeTopicFor(hexid)
@@ -581,6 +582,7 @@ local function initMqttClient(hexid, dbg)
 
   local connOk, res, _, msg = pcall(function() return client:connect(C.aws_hostname, C.mqtt_port, C.mqtt_keepalive) end)
   _mqttClient = client
+  _connectedAt = now()                -- the 60 s 'not connected' allowance counts from here
   if not connOk or res == nil then
     dropClient("connect failed: " .. tostring(connOk and msg or res), dbg)
     return false
@@ -771,7 +773,7 @@ function R.Resident_Poll(config)
     dropClient("no data for " .. quiet .. " s", dbg)
     return
   end
-  if not _mqttConnected and _mqttClient and now() - _connectedAt > 60 and quiet > 60 then
+  if not _mqttConnected and _mqttClient and now() - _connectedAt > 60 then
     dropClient("not connected after 60 s", dbg)
     return
   end

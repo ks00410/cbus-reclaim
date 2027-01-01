@@ -21,6 +21,7 @@ The integration connects via mutual TLS to Reclaim's AWS IoT Core broker, subscr
 |---|---|---|
 | `user_library_reclaim.lua` | User library | Core driver module — registered as `reclaim` |
 | `script_resident_poll.lua` | Resident script (Sleep = 5 s) | Holds the configuration and calls the library |
+| `script_event_boost.lua` | Event script on the `boost_group` C-Bus group (optional) | Records a Boost bell press for the resident script |
 | `tests/test_poll.lua` | (not installed) | Offline test: `luajit tests/test_poll.lua` |
 
 ---
@@ -114,7 +115,11 @@ Save and reload scripts (**Tools → Reload scripts**).
    - **Sleep interval**: `5` seconds
    - **Code**: paste the contents of `script_resident_poll.lua`
    - **Active**: Check Enabled and save.
-3. Reload scripts (**Tools → Reload scripts**).
+3. **Event Script** (1.4.0, only if you want Boost): choose a free C-Bus group (for example a lighting group), set it as
+   `boost_group` in the resident script and **set the panel key on that group to bell press**. Then **Scripting → Event-based → Add**,
+   choose that group (or a keyword tagged on it), code `script_event_boost.lua`.
+4. Reload scripts (**Tools → Reload scripts**). After any change to the library, re-save the resident script: a running resident keeps
+   the library copy it started with.
 
 ---
 
@@ -128,13 +133,15 @@ Everything is set in the resident script's `config` table; anything you leave ou
 | `debug_param` | `Debug` | Boolean User Parameter that turns on verbose logging |
 | `tank_capacity_l` | 315 | Tank size in litres |
 | `tank_target_c` | 60 | Full-charge temperature |
-| `cold_water_c` | 15 | Mains temperature when the inlet sensor reads outside 5-30 °C |
+| `cold_water_c` | 18 | Mains water temperature (fixed). `use_inlet_as_mains = true` uses the inlet sensor instead when it reads 5-30 °C |
 | `shower_temp_c`, `shower_flow_lpm` | 42, 8.0 | Shower model for litres and minutes |
 | `cop_base`, `cop_per_c` | 2.8, 0.075 | Estimated COP = base + per_c × ambient − 0.015 × (outlet − 55), limited to 1.5-6.5 |
 | `poll_active_s`, `poll_idle_s` | 30, 60 | Read requests while the compressor runs and while idle |
 | `watchdog_polls` | 3 | Reconnect when no message arrives for this many poll intervals |
 | `params` | `{}` | Rename any output (`tank_temp = "HW_Tank"`) or skip it (`current_a = false`) |
 | `status_param` | `ReclaimHW_Status` | Connection status text |
+| `boost_group` | none | C-Bus group for Boost, e.g. `"0/56/200"`. Set the panel key to bell press. Unset = no Boost |
+| `boost_request_timeout_s` | 120 | A Boost press that cannot be sent (not connected) for this long is dropped |
 
 ## Step 6 — C-Bus User Parameters
 
@@ -163,6 +170,8 @@ Create the following User Parameters in your C-Bus project / LogicMachine under 
 | `ReclaimHW_ShowerMins` | Float (14) | min | Available shower duration (8.0 L/min @ 42°C) |
 | `ReclaimHW_LastUpdated` | String (255) | — | Last telemetry timestamp string |
 | `ReclaimHW_Status` | String (255) | — | Optional. `OK`, `Connecting` or `ERROR: ...` (connection state) |
+| `ReclaimHW_State` | UInt32 (12) | — | 1.4.0. Custom values: `0` No data, `1` Idle, `2` Heating, `3` Boost, `4` Error. 0 until the first message |
+| `ReclaimHW_LastCOP` | Float (14) | — | 1.4.0. Mean estimated COP of the current or last heating run, held while idle |
 | `Debug` | Boolean (1) | — | Global debug logging toggle |
 
 ---
@@ -217,10 +226,11 @@ You can trigger Reclaim controls from any C-Bus Event Script or automation using
 - `8`: PV Default Timer
 - `9`: Holiday Mode
 
-**Example Event Script to Toggle Boost:**
-```lua
--- Attach to a C-Bus Boost Group Address or Trigger button:
-local val = event.getvalue()
-local is_on = (val == 255 or val == 1 or val == true)
-reclaim.WriteRegister(40990, is_on and 1 or 0)
-```
+`WriteRegister` only works **inside the resident script**: it sends on that script's MQTT connection, and every script on the controller
+runs in its own Lua state. Called from an event script it returns false ("MQTT client not connected").
+
+**Boost on a bell press (1.4.0):** set `boost_group` in the resident script to a C-Bus group and set the panel key on that group to
+**bell press** (a dashboard button can press the same group). `script_event_boost.lua`, attached to that group, stores the press time in
+`storage` (`reclaim:boost_request`) and writes the group back to 0. The resident sends register 40990 = 1 within one cycle (about 5 s) and
+clears the request. A press older than `boost_request_timeout_s` (120 s, e.g. while the heat pump is offline) is dropped and logged.
+There is no stop: a boost ends by itself.

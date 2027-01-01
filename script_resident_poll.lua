@@ -3,9 +3,11 @@
 -- =============================================================================
 -- Platform : Schneider SpaceLogic C-Bus Application Controller (5500AC / 5500NAC), Lua 5.1
 -- File     : script_resident_poll.lua   (resident script, sleep 5 s)
--- Needs    : the user library user.reclaim (user_library_reclaim.lua 1.3.0 or later), secrets.reclaim in user.secrets, and the
+-- Needs    : the user library user.reclaim (user_library_reclaim.lua 1.4.0 or later), secrets.reclaim in user.secrets, and the
 --            three certificate files on the controller (see README).
--- Version  : 1.3.2 (2026-12-31)  - all settings live here; anything left out uses the library default.
+-- Version  : 1.4.0 (2027-01-01)  - all settings live here; anything left out uses the library default.
+-- Boost     : optional. Set boost_group below to a C-Bus group, set the panel key on that group to BELL PRESS, and attach
+--             script_event_boost.lua (event script) to the same group. Leave boost_group nil for no Boost.
 -- =============================================================================
 
 local loaded = require("user.reclaim")
@@ -27,6 +29,10 @@ local config = {
   -- Polling (seconds): read requests while the compressor runs / while idle
   poll_active_s   = 30,
   poll_idle_s     = 60,
+  -- Boost (1.4.0): the C-Bus group a panel key (set to bell press) or dashboard button presses, e.g. "0/56/200". nil = no Boost.
+  -- script_event_boost.lua on that group stores the request; this script sends it. A request older than the timeout is dropped.
+  boost_group             = nil,
+  boost_request_timeout_s = 120,
   -- Optional: rename or skip any output, e.g. params = { current_a = false, tank_temp = "HW_TankTemp" }
   params          = {},
 }

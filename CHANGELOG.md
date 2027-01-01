@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), following [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2027-01-01
+### Added
+- **`ReclaimHW_State`** (uint32 with custom values): `0` No data, `1` Idle, `2` Heating, `3` Boost, `4` Error. Derived in the library from the connection status and the pump (register 200) and boost (40990) values. It stays 0 until the first message; an error writes `4` once per outage. Written change-only, like every value.
+- **`ReclaimHW_LastCOP`** (float): the mean estimated COP of the current or last heating run. It is held while the compressor is off, so a display never shows the idle `EstCOP` of 0. Samples below 100 W (estimate 0) are not counted.
+- **Boost on a bell press.** New resident setting `boost_group` (a C-Bus group, no default: unset = no Boost). Set the panel key on that group to bell press. **`script_event_boost.lua`** (event script on that group) stores the press time in `storage` (`reclaim:boost_request`) and writes the group back to 0; it does not load the library. The resident sends register 40990 = 1 and clears the request; a request older than `boost_request_timeout_s` (120 s) is dropped and logged. There is no stop.
+### Changed
+- The README's example event script that called `reclaim.WriteRegister` is replaced. `WriteRegister` sends on the resident script's MQTT connection; an event script runs in its own Lua state with no connection, so the call returned false there ("MQTT client not connected").
+- README: `cold_water_c` default is 18 (the table still said 15 after 1.3.2).
+### Tests
+- `tests/test_poll.lua`: state derivation and transitions (Heating, Boost, Idle, Error on a lost connection, held through retries, back after the reconnect), LastCOP over a run (mean, held while idle, a new run starts fresh), and Boost (the event script stores the press, writes the group to 0 and ignores its own 0; the resident sends 40990 = 1 once and clears it; off without `boost_group`; a press while offline waits, then is dropped after the timeout and not sent later; never 40990 = 0). 56 checks.
+
 ## [1.3.2] - 2026-12-31
 ### Changed
 - **Mains water temperature is a fixed 18 °C by default** (`cold_water_c`, set in the resident script). The heat pump inlet sensor was used as mains whenever it read 5-30 °C, but on this unit it reads tank or loop water: 23 °C idle and 49-50 °C while heating (2026-12-31). The idle reading made the charge, stored energy, litres and shower minutes depend on that sensor. `use_inlet_as_mains = true` restores the old behaviour for installs where it really measures mains. 18 °C matches r5e/ha-reclaim-tank-insights.

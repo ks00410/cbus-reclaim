@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Platform : Clipsal C-Bus 5500AC (LogicMachine OEM), Lua 5.1
 -- Protocol : AWS IoT Core MQTT, mutual TLS, port 8883
--- Version  : 1.3.2 (2026-12-31)
+-- Version  : 1.4.0 (2027-01-01)
 -- Author   : C-Bus Smart Home
 --
 -- File     : user_library_reclaim.lua
@@ -11,6 +11,11 @@
 --            Exposes global table `reclaim` with entry point reclaim.Resident_Poll()
 --
 -- CHANGELOG:
+--   v1.4.0 (2027-01-01): ReclaimHW_State (0 No data, 1 Idle, 2 Heating, 3 Boost, 4 Error), derived from the status, pump and boost
+--                        values. ReclaimHW_LastCOP: the mean estimated COP of the current or last heating run, held while idle (the
+--                        live EstCOP reads 0 whenever the compressor is off). Boost on a bell press: script_event_boost.lua (on the
+--                        boost_group) stores a request in storage; the resident sends register 40990 = 1 and clears it. WriteRegister
+--                        only works inside the resident script (it needs the resident's MQTT connection).
 --   v1.3.2 (2026-12-31): mains temperature is a fixed 18 C by default (cold_water_c). The heat pump inlet sensor is not mains on
 --                        Reclaim units (23 C idle, 49-50 C while heating), so using it skewed every derived figure. use_inlet_as_mains
 --                        turns the old behaviour back on.
@@ -72,6 +77,11 @@ local DEFAULTS = {
   cop_per_c            = 0.075,
   status_param         = "ReclaimHW_Status",       -- OK / Connecting / ERROR: ...   (optional: create it to see the state)
   last_updated_param   = "ReclaimHW_LastUpdated",
+  -- 1.4.0: Boost on a bell press. boost_group is the C-Bus group the panel key (set to bell press) or dashboard button presses;
+  -- script_event_boost.lua on that group stores a request under boost_storage_key, and this script sends it. No default: nil = off.
+  boost_group          = nil,          -- e.g. "0/56/200" (network/application/group)
+  boost_storage_key    = "reclaim:boost_request",   -- must match script_event_boost.lua
+  boost_request_timeout_s = 120,       -- a request older than this (e.g. pressed while offline) is dropped and logged
   params               = nil,          -- override any User Parameter name, e.g. { tank_temp = "HW_Tank" }; false = do not write it
 }
 
@@ -147,7 +157,15 @@ local DEFAULT_PARAM_MAP = {
   reheat_time   = "ReclaimHW_ReheatTime",
   hot_water_vol = "ReclaimHW_HotWaterVol",
   shower_mins   = "ReclaimHW_ShowerMins",
+  state         = "ReclaimHW_State",      -- 1.4.0: 0 No data, 1 Idle, 2 Heating, 3 Boost, 4 Error (create it with these custom values)
+  last_cop      = "ReclaimHW_LastCOP",    -- 1.4.0: mean estimated COP of the current or last heating run
 }
+
+-- ReclaimHW_State values (set the same numbers as the parameter's custom values so the dashboard shows the words).
+local STATE = { NO_DATA = 0, IDLE = 1, HEATING = 2, BOOST = 3, ERROR = 4 }
+R.STATE = STATE
+
+local BOOST_REG = 40990   -- Modbus register: 1 = start boost
 
 -- The parameter name for a field: config.params wins (false = do not write), then the default.
 local function paramFor(field)
@@ -193,6 +211,10 @@ local _lastWritten, _lastWrittenAt = {}, {}
 
 -- Last status text written, so it is written (and logged) only on change.
 local _lastStatus = nil
+
+-- 1.4.0: the current heating run's COP samples (for ReclaimHW_LastCOP).
+local _run = { sum = 0, n = 0, active = false }
+local _errorStateWritten = false   -- State 4 written for the current outage (reset by the next OK)
 
 
 -- =============================================================================
@@ -277,6 +299,14 @@ local function setStatus(text, dbg)
   _lastStatus = text
   if text:find("^ERROR") then warnlog("status: " .. text) else debuglog("status: " .. text, dbg) end
   setIfChanged(C.status_param, text, dbg)
+  -- 1.4.0: the first error shows on the State parameter at once, once per outage (the retries alternate "Connecting" and new
+  -- ERROR texts; one write is enough, and it keeps the writes change-only).
+  if text == "OK" then
+    _errorStateWritten = false
+  elseif text:find("^ERROR") and not _errorStateWritten then
+    _errorStateWritten = true
+    setIfChanged(paramFor("state"), STATE.ERROR, dbg)
+  end
 end
 
 -- =============================================================================
@@ -492,6 +522,31 @@ function R.calcShowerMins(hotWaterVol, flowRateLpm)
   return math.floor(mins * 10 + 0.5) / 10
 end
 local calcShowerMins = R.calcShowerMins
+
+-- 1.4.0: the state the dashboard shows. statusText is the last status ("OK", "Connecting", "ERROR: ..."), pump and boost the
+-- decoded register values (1 = on). Boost wins over Heating (a boost run heats too). Returns a STATE number.
+function R.deriveState(statusText, pump, boost)
+  if type(statusText) == "string" and statusText:find("^ERROR") then return STATE.ERROR end
+  if pump == nil and boost == nil then return STATE.NO_DATA end
+  if boost == 1 then return STATE.BOOST end
+  if pump == 1 then return STATE.HEATING end
+  return STATE.IDLE
+end
+
+-- 1.4.0: mean estimated COP over a heating run. run = { sum, n, active } (module state, or a test table). Call once per decoded
+-- message. A sample counts only while the compressor runs and the estimate is above 0 (calcEstimatedCOP gives 0 below 100 W).
+-- A new run starts on the first counted sample after the compressor was off. Returns the run's mean (2 decimals), or nil when the
+-- run has no samples yet: the caller then writes nothing, so the parameter keeps the last run's value while idle.
+function R.updateRunCOP(run, pumpActive, cop)
+  if not pumpActive then
+    run.active = false
+    return nil
+  end
+  if cop == nil or cop <= 0 then return nil end
+  if not run.active then run.sum, run.n, run.active = 0, 0, true end
+  run.sum, run.n = run.sum + cop, run.n + 1
+  return math.floor(run.sum / run.n * 100 + 0.5) / 100
+end
 
 -- Build a sorted debug table string from a flat key→value table for log output.
 local function buildDebugTable(tbl, title)
@@ -753,6 +808,10 @@ function R.Resident_Poll(config)
   local hexid = deriveHexId(unit_id)
   if not hexid then return end
 
+  -- ── 2b. Boost request (1.4.0): stored by script_event_boost.lua on a bell press ─
+  -- Before the connection steps, which return early while the client is down, so a stale request is still dropped in an outage.
+  if C.boost_group then R._handleBoostRequest(dbg) end
+
   -- ── 3. Ensure the MQTT client exists (with back-off after a failure) ─────
   if not _mqttClient then
     if now() < _retryAt then return end
@@ -796,6 +855,8 @@ function R.Resident_Poll(config)
   setStatus("OK", dbg)
 
   _pumpActive = (st.pump == 1)
+  -- 1.4.0: State from the pump and boost values (change-only, like every other value). 0 No data until the first message.
+  setIfChanged(paramFor("state"), R.deriveState("OK", st.pump, st.boost), dbg)
 
   -- Thermal model (Tank Insights). Mains temperature is cold_water_c (fixed) unless use_inlet_as_mains is set.
   local coldTemp = C.cold_water_c
@@ -807,10 +868,11 @@ function R.Resident_Poll(config)
   st.reheat_time   = calcReheatTime(st.tank_temp, C.tank_target_c, st.heat_output, C.tank_capacity_l)
   st.hot_water_vol = calcHotWaterVolume(st.tank_temp, coldTemp, C.tank_capacity_l)
   st.shower_mins   = calcShowerMins(st.hot_water_vol, C.shower_flow_lpm)
+  st.last_cop      = R.updateRunCOP(_run, _pumpActive, st.est_cop)     -- nil while idle: the last run's value is kept
 
   local fields = { "tank_temp", "ambient_temp", "outlet_temp", "inlet_temp", "power_w", "current_a", "pump", "boost",
                    "comp_speed", "comp_hours", "comp_starts", "tank_energy", "tank_soc", "est_cop", "heat_output",
-                   "reheat_time", "hot_water_vol", "shower_mins" }
+                   "reheat_time", "hot_water_vol", "shower_mins", "last_cop" }
   for _, f in ipairs(fields) do setIfChanged(paramFor(f), st[f], dbg) end
   setIfChanged(paramFor("mode"), st.mode_label, dbg)          -- the label, not the raw code
 
@@ -825,10 +887,34 @@ function R.Resident_Poll(config)
   end
 end
 
+-- 1.4.0: send a pending Boost request. script_event_boost.lua stores os.time() under boost_storage_key on a bell press of
+-- boost_group. Runs here because WriteRegister needs this script's MQTT connection. A request older than boost_request_timeout_s
+-- (pressed while offline) is dropped, so a press during an outage does not start a boost hours later.
+local function storageGet(k) if type(storage) == "table" and storage.get then local ok, v = pcall(storage.get, k) return ok and v or nil end end
+local function storageClear(k) if type(storage) == "table" and storage.set then pcall(storage.set, k, nil) end end
+
+function R._handleBoostRequest(dbg)
+  local key = C.boost_storage_key
+  local at = tonumber(storageGet(key))
+  if not at then return end
+  local age = now() - at
+  if age > C.boost_request_timeout_s then
+    warnlog("Boost request dropped: " .. age .. " s old (not sent within " .. C.boost_request_timeout_s .. " s)")
+    storageClear(key)
+    return
+  end
+  if not _mqttConnected then return end             -- wait for the connection, up to the timeout
+  if R.WriteRegister(BOOST_REG, 1) then
+    infolog("Boost started (bell press on " .. tostring(C.boost_group) .. ")")
+    storageClear(key)
+  end
+end
+
 -- For tests and diagnostics.
 function R._state()
   return { connected = _mqttConnected, client = _mqttClient ~= nil, fail = _failCount, retry_at = _retryAt,
-           last_message = _lastMessageTime, last_publish = _lastPublishTime, status = _lastStatus }
+           last_message = _lastMessageTime, last_publish = _lastPublishTime, status = _lastStatus,
+           run = { sum = _run.sum, n = _run.n, active = _run.active } }
 end
 
 return R
